@@ -1,0 +1,408 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+const DEFAULT_CONFIG_REPOSITORY = 'git@ssh.bitbucket.org:mrjohnmain/nina-config.git';
+const LARAVEL_VERSION = '^13.0';
+const DEV_COMPOSER_FILE = 'composer.nina-dev.json';
+const DEV_LOCK_FILE = 'composer.nina-dev.lock';
+
+function out(string $message): void
+{
+    fwrite(STDOUT, $message . PHP_EOL);
+}
+
+function error(string $message): void
+{
+    fwrite(STDERR, "NINA: {$message}" . PHP_EOL);
+}
+
+function fail(string $message, int $code = 1): never
+{
+    error($message);
+    exit($code);
+}
+
+/** Run a command without invoking a shell. */
+function run(array $command, ?string $cwd = null, array $extraEnv = []): void
+{
+    $display = implode(' ', array_map('escapeshellarg', $command));
+    out("\n> {$display}" . ($cwd ? "  [{$cwd}]" : ''));
+
+    $env = array_merge(getenv() ?: [], $extraEnv);
+    $process = proc_open($command, [0 => STDIN, 1 => STDOUT, 2 => STDERR], $pipes, $cwd, $env);
+    if (!is_resource($process)) {
+        throw new RuntimeException("Could not start process: {$display}");
+    }
+
+    $status = proc_close($process);
+    if ($status !== 0) {
+        throw new RuntimeException("Command failed with exit code {$status}: {$display}", $status);
+    }
+}
+
+function capture(array $command, ?string $cwd = null): string
+{
+    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Could not start: ' . implode(' ', $command));
+    }
+    fclose($pipes[0]);
+    $stdout = stream_get_contents($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $status = proc_close($process);
+    if ($status !== 0) {
+        throw new RuntimeException(trim($stderr) ?: 'Command failed: ' . implode(' ', $command), $status);
+    }
+    return trim($stdout);
+}
+
+function projectRoot(): string
+{
+    $directory = getcwd();
+    while ($directory !== false) {
+        if (is_file($directory . '/artisan')) {
+            return $directory;
+        }
+        $parent = dirname($directory);
+        if ($parent === $directory) break;
+        $directory = $parent;
+    }
+    fail('Run this command from inside a NINA/Laravel site.');
+}
+
+function configRepository(): string
+{
+    return getenv('NINA_CONFIG_REPOSITORY') ?: DEFAULT_CONFIG_REPOSITORY;
+}
+
+function configDirectory(string $root): string
+{
+    return $root . '/nina-config';
+}
+
+function assertManagedConfig(string $config): void
+{
+    if (!is_dir($config . '/.git') && !is_file($config . '/.git')) {
+        fail("No managed nina-config Git checkout found. Expected {$config}.");
+    }
+}
+
+function readJson(string $path): array
+{
+    if (!is_file($path)) return [];
+    $data = json_decode((string) file_get_contents($path), true);
+    if (!is_array($data)) {
+        throw new RuntimeException("Invalid JSON in {$path}");
+    }
+    return $data;
+}
+
+/** Return direct Composer packages whose constraints were added, removed or changed. */
+function changedComposerPackages(array $before, array $after): array
+{
+    $old = array_merge($before['require'] ?? [], $before['require-dev'] ?? []);
+    $new = array_merge($after['require'] ?? [], $after['require-dev'] ?? []);
+    $names = array_unique(array_merge(array_keys($old), array_keys($new)));
+    $changed = [];
+    foreach ($names as $name) {
+        if (($old[$name] ?? null) !== ($new[$name] ?? null)) {
+            $changed[] = $name;
+        }
+    }
+    sort($changed);
+    return $changed;
+}
+
+function composerUpdateForManifestChange(string $root, array $before, array $after): void
+{
+    $changed = changedComposerPackages($before, $after);
+    $old = array_merge($before['require'] ?? [], $before['require-dev'] ?? []);
+    $new = array_merge($after['require'] ?? [], $after['require-dev'] ?? []);
+    $removed = array_diff(array_keys($old), array_keys($new));
+
+    if ($removed !== []) {
+        // Removed package names are not valid update targets; update the remaining
+        // direct requirements so Composer can prune packages no longer reachable.
+        $changed = array_keys($new);
+    }
+
+    // Always refresh the main NINA package when the central configuration is updated.
+    // Its own Composer requirements may have changed even if the root constraints did not.
+    if (isset($new['mrjohnmain/nina'])) {
+        $changed[] = 'mrjohnmain/nina';
+    }
+
+    $changed = array_values(array_unique(array_filter($changed, static fn (string $name): bool =>
+        $name !== 'php'
+        && !str_starts_with($name, 'ext-')
+        && !str_starts_with($name, 'lib-')
+        && !in_array($name, ['composer-plugin-api', 'composer-runtime-api'], true)
+    )));
+
+    if ($changed === []) {
+        out('No Composer packages require updating; refreshing lock metadata only.');
+        run(['composer', 'update', '--lock', '--no-interaction', '--prefer-dist'], $root);
+        run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+        return;
+    }
+
+    sort($changed);
+    out('Updating only affected Composer packages: ' . implode(', ', $changed));
+    $command = array_merge(
+        ['composer', 'update', '--with-all-dependencies', '--no-interaction', '--prefer-dist'],
+        $changed,
+    );
+    run($command, $root);
+}
+
+function initSite(): void
+{
+    $root = projectRoot();
+    $config = configDirectory($root);
+
+    foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $managedFile) {
+        $path = $root . '/' . $managedFile;
+        if (file_exists($path) && !is_link($path)) {
+            fail("Refusing to replace existing {$managedFile}. Use 'nina new' for a fresh Laravel project; 'nina init' is for an existing NINA checkout/deployment.");
+        }
+    }
+
+    if (!file_exists($config)) {
+        out('Cloning centrally managed NINA configuration...');
+        run(['git', 'clone', configRepository(), 'nina-config'], $root);
+    }
+    assertManagedConfig($config);
+    run(['bash', 'nina-config/init'], $root);
+    out('NINA site initialisation completed.');
+}
+
+function newSite(string $destination): void
+{
+    $destination = str_starts_with($destination, DIRECTORY_SEPARATOR)
+        ? $destination
+        : getcwd() . DIRECTORY_SEPARATOR . $destination;
+    $destination = rtrim($destination, DIRECTORY_SEPARATOR);
+
+    if ($destination === '' || file_exists($destination)) {
+        fail("Destination already exists or is invalid: {$destination}");
+    }
+
+    $parent = dirname($destination);
+    if (!is_dir($parent) && !mkdir($parent, 0775, true) && !is_dir($parent)) {
+        fail("Could not create destination parent: {$parent}");
+    }
+
+    try {
+        out('Creating Laravel project...');
+        run(['composer', 'create-project', 'laravel/laravel', $destination, LARAVEL_VERSION, '--no-interaction']);
+        out('Cloning centrally managed NINA configuration...');
+        run(['git', 'clone', configRepository(), 'nina-config'], $destination);
+
+        foreach (['composer.json', 'composer.lock', 'package.json', 'package-lock.json', 'vite.config.js', 'compile', 'publish'] as $file) {
+            $path = $destination . '/' . $file;
+            if (is_file($path) || is_link($path)) unlink($path);
+        }
+
+        run(['git', 'init'], $destination);
+        run(['bash', 'nina-config/init'], $destination);
+        out("\nNINA site created successfully: {$destination}");
+        out('Configure the database in .env, then run php artisan migrate when ready.');
+    } catch (Throwable $exception) {
+        error('Site creation failed: ' . $exception->getMessage());
+        error("The incomplete directory has been retained for inspection: {$destination}");
+        exit(1);
+    }
+}
+
+function copyIfPresent(string $source, string $destination): bool
+{
+    if (!is_file($source)) return false;
+    if (!copy($source, $destination)) throw new RuntimeException("Could not back up {$source}");
+    return true;
+}
+
+function updateSite(): void
+{
+    $root = projectRoot();
+    $config = configDirectory($root);
+    assertManagedConfig($config);
+
+    if (is_file($root . '/' . DEV_COMPOSER_FILE)) {
+        fail('Local NINA development mode is enabled. Run "nina dev disable" before updating the managed site dependencies.');
+    }
+
+    $dirty = capture(['git', 'status', '--porcelain'], $config);
+    if ($dirty !== '') {
+        fail('nina-config has local changes. Commit or stash them before updating.');
+    }
+
+    $oldCommit = capture(['git', 'rev-parse', 'HEAD'], $config);
+    $before = readJson($root . '/composer.json');
+    $backupDir = sys_get_temp_dir() . '/nina-update-' . bin2hex(random_bytes(6));
+    if (!mkdir($backupDir, 0700, true)) fail('Could not create update backup directory.');
+
+    $hadComposerLock = copyIfPresent($root . '/composer.lock', $backupDir . '/composer.lock');
+    $hadNpmLock = copyIfPresent($root . '/package-lock.json', $backupDir . '/package-lock.json');
+
+    try {
+        run(['git', 'pull', '--ff-only'], $config);
+        $after = readJson($root . '/composer.json');
+        composerUpdateForManifestChange($root, $before, $after);
+        run(['bash', './compile'], $root);
+        out('NINA configuration and dependencies updated successfully.');
+        out('Review and commit composer.lock and package-lock.json.');
+        foreach (['composer.lock', 'package-lock.json'] as $filename) @unlink($backupDir . '/' . $filename);
+        @rmdir($backupDir);
+    } catch (Throwable $exception) {
+        error('Update failed: ' . $exception->getMessage());
+        error('Attempting to restore the previous configuration and dependency locks...');
+        try {
+            run(['git', 'reset', '--hard', $oldCommit], $config);
+            foreach ([
+                ['composer.lock', $hadComposerLock],
+                ['package-lock.json', $hadNpmLock],
+            ] as [$filename, $existed]) {
+                $target = $root . '/' . $filename;
+                if ($existed) {
+                    if (!copy($backupDir . '/' . $filename, $target)) {
+                        throw new RuntimeException("Could not restore {$filename}");
+                    }
+                } elseif (is_file($target)) {
+                    unlink($target);
+                }
+            }
+            if ($hadComposerLock) run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+            run(['bash', './compile'], $root);
+            foreach (['composer.lock', 'package-lock.json'] as $filename) @unlink($backupDir . '/' . $filename);
+            @rmdir($backupDir);
+            error('Rollback completed. The previous configuration and lockfiles have been restored.');
+        } catch (Throwable $rollbackError) {
+            error('ROLLBACK INCOMPLETE: ' . $rollbackError->getMessage());
+            error('Inspect the site before deploying. Backup files retained at: ' . $backupDir);
+            exit(2);
+        }
+        fail('Update was rolled back. No deployment should be made from the failed update.', 1);
+    }
+}
+
+function statusSite(): void
+{
+    $root = projectRoot();
+    $config = configDirectory($root);
+    assertManagedConfig($config);
+
+    $branch = capture(['git', 'branch', '--show-current'], $config);
+    $commit = capture(['git', 'rev-parse', '--short', 'HEAD'], $config);
+    $dirty = capture(['git', 'status', '--porcelain'], $config) !== '';
+    out('NINA site: ' . $root);
+    out('Configuration: ' . ($branch ?: '(detached)') . ' @ ' . $commit);
+    out('Configuration checkout: ' . ($dirty ? 'has local changes' : 'clean'));
+
+    foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $file) {
+        $path = $root . '/' . $file;
+        $target = is_link($path) ? readlink($path) : false;
+        out(sprintf('%-18s %s', $file, $target === false ? 'NOT LINKED' : '-> ' . $target));
+    }
+    out('Composer lock: ' . (is_file($root . '/composer.lock') ? 'present' : 'missing'));
+    out('npm lock:      ' . (is_file($root . '/package-lock.json') ? 'present' : 'missing'));
+    out('Local NINA development: ' . (is_file($root . '/' . DEV_COMPOSER_FILE) ? 'enabled' : 'disabled'));
+}
+
+function devEnable(string $path): void
+{
+    $root = projectRoot();
+    $path = realpath($path) ?: '';
+    if ($path === '' || !is_file($path . '/composer.json')) {
+        fail('The supplied NINA checkout must be a directory containing composer.json.');
+    }
+
+    $manifest = readJson($root . '/composer.json');
+    $repositories = $manifest['repositories'] ?? [];
+    $repositories = array_values(array_filter($repositories, static function ($repository): bool {
+        $url = (string) ($repository['url'] ?? '');
+        return !str_contains($url, 'mrjohnmain/nina.git') && !str_ends_with($url, '/nina');
+    }));
+    array_unshift($repositories, [
+        'type' => 'path',
+        'url' => $path,
+        'options' => ['symlink' => true, 'versions' => ['mrjohnmain/nina' => 'dev-main']],
+    ]);
+    $manifest['repositories'] = $repositories;
+
+    $target = $root . '/' . DEV_COMPOSER_FILE;
+    if (file_put_contents($target, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n") === false) {
+        fail('Could not write local development Composer manifest.');
+    }
+    if (!is_file($root . '/' . DEV_LOCK_FILE) && is_file($root . '/composer.lock')) {
+        if (!copy($root . '/composer.lock', $root . '/' . DEV_LOCK_FILE)) fail('Could not seed development lockfile.');
+    }
+
+    run(['composer', 'update', 'mrjohnmain/nina', '--with-all-dependencies', '--no-interaction', '--prefer-dist'], $root, ['COMPOSER' => DEV_COMPOSER_FILE]);
+    out('Local NINA development checkout linked: ' . $path);
+    out('Use COMPOSER=' . DEV_COMPOSER_FILE . ' composer install when working in development mode.');
+}
+
+function devDisable(): void
+{
+    $root = projectRoot();
+    @unlink($root . '/' . DEV_COMPOSER_FILE);
+    @unlink($root . '/' . DEV_LOCK_FILE);
+    run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+    out('Local NINA development mode disabled; the normal site lockfile is active.');
+}
+
+function help(): void
+{
+    out(<<<'TXT'
+NINA Installer
+
+Usage:
+  nina new <directory>       Create and initialise a NINA Laravel site
+  nina init                  Reinitialise an existing NINA site/deployment checkout
+  nina update                Update central config and only affected Composer packages
+  nina status                Show configuration and development status
+  nina dev enable <path>     Link a local NINA package checkout
+  nina dev disable           Return to the site's normal Composer lockfile
+
+Environment:
+  NINA_CONFIG_REPOSITORY     Override the nina-config Git repository URL
+TXT);
+}
+
+$command = $argv[1] ?? 'help';
+try {
+    switch ($command) {
+        case 'new':
+            if (!isset($argv[2])) fail('Usage: nina new <directory>');
+            newSite($argv[2]);
+            break;
+        case 'init':
+            initSite();
+            break;
+        case 'update':
+            updateSite();
+            break;
+        case 'status':
+            statusSite();
+            break;
+        case 'dev':
+            $action = $argv[2] ?? '';
+            if ($action === 'enable' && isset($argv[3])) devEnable($argv[3]);
+            elseif ($action === 'disable') devDisable();
+            else fail('Usage: nina dev enable <path> | nina dev disable');
+            break;
+        case 'help':
+        case '--help':
+        case '-h':
+            help();
+            break;
+        default:
+            fail("Unknown command '{$command}'. Run nina help.");
+    }
+} catch (Throwable $exception) {
+    fail($exception->getMessage(), $exception->getCode() > 0 ? $exception->getCode() : 1);
+}

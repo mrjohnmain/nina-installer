@@ -1,0 +1,17 @@
+{
+    "name": "mrjohnmain/nina-installer",
+    "description": "Create and maintain NINA-driven Laravel sites",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.3 || ^8.4 || ^8.5"
+    },
+    "bin": ["bin/nina"],
+    "autoload": {
+        "psr-4": {
+            "MrJohnMain\\NinaInstaller\\": "src/"
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
