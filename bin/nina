@@ -204,6 +204,25 @@ function composerUpdateForManifestChange(string $root, array $before, array $aft
  * identity. The CLI account need not own individual compiled files; it only
  * needs permission to clear the views directory.
  */
+/**
+ * A legacy/local-development setup may have symlinked the Composer vendor
+ * package directly to the shared NINA checkout. Managed updates must use a
+ * normal Composer dist installation instead. Unlink only the vendor symlink;
+ * never modify or remove its target.
+ */
+function detachManagedNinaVendorSymlink(string $root): void
+{
+    $vendorPackage = $root . '/vendor/mrjohnmain/nina';
+    if (!is_link($vendorPackage)) return;
+
+    $target = readlink($vendorPackage);
+    if (!unlink($vendorPackage)) {
+        throw new RuntimeException('Could not detach the NINA vendor symlink at ' . $vendorPackage);
+    }
+
+    out('Detached legacy NINA vendor symlink' . ($target !== false ? ' (' . $target . ')' : '') . '; Composer will install an independent package copy. The linked checkout has not been modified.');
+}
+
 function clearCompiledViews(string $root): void
 {
     if (!is_file($root . '/artisan')) {
@@ -290,6 +309,9 @@ function initSite(bool $existing = false, bool $dryRun = false): void
         $defaultBranch = configDefaultBranch($config);
         $currentBranch = capture(['git', 'branch', '--show-current'], $config);
         if ($currentBranch !== $defaultBranch) run(['git', 'checkout', $defaultBranch], $config);
+        // Existing sites may still have the Composer vendor package linked
+        // directly to a shared NINA checkout. Detach it before managed setup.
+        detachManagedNinaVendorSymlink($root);
         run(['bash', 'nina-config/init'], $root, $existing ? ['NINA_EXISTING_MIGRATION' => '1'] : []);
         if ($existing) clearCompiledViews($root);
         out('NINA site initialisation completed.');
@@ -459,6 +481,10 @@ function updateSite(bool $allowDirty = false): void
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
         run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
+        // Managed Composer updates must not operate on the shared NINA Git
+        // checkout through a legacy vendor symlink. Detach the link itself;
+        // the shared checkout and its uncommitted work remain untouched.
+        detachManagedNinaVendorSymlink($root);
         composerUpdateForManifestChange($root, $before, $after);
         clearCompiledViews($root);
         run(['bash', './compile'], $root);
@@ -491,15 +517,21 @@ function updateSite(bool $allowDirty = false): void
             // The pre-update lockfile may already have been inconsistent with its
             // manifest (as on older sites). Never run Composer against that pair.
             // Only reinstall when Composer confirms the restored lock is usable.
+            $dependenciesRestored = false;
             if ($backupState['composer.lock']) {
                 try {
                     run(['composer', 'install', '--dry-run', '--no-interaction', '--prefer-dist'], $root);
                     run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+                    $dependenciesRestored = true;
                 } catch (Throwable $installError) {
-                    error('The original manifest/lockfile pair was restored, but Composer could not validate/reinstall it. The vendor directory has been left untouched: ' . $installError->getMessage());
+                    error('The original manifest/lockfile pair was restored, but Composer could not validate/reinstall it. The vendor directory may be incomplete; Artisan commands will be skipped: ' . $installError->getMessage());
                 }
             }
-            clearCompiledViews($root);
+            if ($dependenciesRestored) {
+                clearCompiledViews($root);
+            } else {
+                error('Skipping Laravel Artisan commands because Composer dependencies were not successfully restored.');
+            }
             // Only rebuild if the managed compile script is available.
             if (is_file($root . '/compile')) run(['bash', './compile'], $root);
             foreach ($backupFiles as $filename) @unlink($backupDir . '/' . $filename);
@@ -616,6 +648,7 @@ function devDisable(): void
     $root = projectRoot();
     @unlink($root . '/' . DEV_COMPOSER_FILE);
     @unlink($root . '/' . DEV_LOCK_FILE);
+    detachManagedNinaVendorSymlink($root);
     run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
     out('Local NINA development mode disabled; the normal site lockfile is active.');
 }
