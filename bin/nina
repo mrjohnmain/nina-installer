@@ -84,8 +84,28 @@ function configDirectory(string $root): string
     return $root . '/nina-config';
 }
 
+function ensureGitHubConfigRemote(string $config): void
+{
+    $current = capture(['git', 'remote', 'get-url', 'origin'], $config);
+    $normalised = strtolower(str_replace('\\', '/', $current));
+    $isKnownBitbucketConfig = preg_match('~(?:ssh://)?git@(?:ssh\.)?bitbucket\.org[:/]mrjohnmain/nina-config(?:\.git)?$~', $normalised)
+        || preg_match('~https?://(?:[^@/]+@)?(?:ssh\.)?bitbucket\.org/mrjohnmain/nina-config(?:\.git)?$~', $normalised);
+    $isExpectedGitHubConfig = preg_match('~git@github\.com:mrjohnmain/nina-config(?:\.git)?$~', $normalised)
+        || preg_match('~https://github\.com/mrjohnmain/nina-config(?:\.git)?$~', $normalised);
+
+    if ($isExpectedGitHubConfig) return;
+    if (!$isKnownBitbucketConfig) {
+        fail("The nina-config origin is not a recognised mrjohnmain repository ({$current}); refusing to change it automatically.");
+    }
+
+    $target = configRepository();
+    out("Migrating nina-config origin from Bitbucket to {$target}...");
+    run(['git', 'remote', 'set-url', 'origin', $target], $config);
+}
+
 function configDefaultBranch(string $config): string
 {
+    ensureGitHubConfigRemote($config);
     run(['git', 'fetch', 'origin'], $config);
     try { run(['git', 'remote', 'set-head', 'origin', '-a'], $config); } catch (Throwable $ignored) {}
     try {
@@ -408,31 +428,37 @@ function updateSite(bool $allowDirty = false): void
     $backupDir = sys_get_temp_dir() . '/nina-update-' . bin2hex(random_bytes(6));
     if (!mkdir($backupDir, 0700, true)) fail('Could not create update backup directory.');
 
-    $hadComposerLock = copyIfPresent($root . '/composer.lock', $backupDir . '/composer.lock');
-    $hadNpmLock = copyIfPresent($root . '/package-lock.json', $backupDir . '/package-lock.json');
+    $backupFiles = ['composer.json', 'package.json', 'composer.lock', 'package-lock.json'];
+    $backupState = [];
+    foreach ($backupFiles as $filename) {
+        $backupState[$filename] = copyIfPresent($root . '/' . $filename, $backupDir . '/' . $filename);
+    }
 
     try {
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
+        $syncScript = $config . '/scripts/sync-manifests.php';
+        if (!is_file($syncScript)) {
+            throw new RuntimeException('The updated nina-config checkout is missing scripts/sync-manifests.php. Check that origin points to the current GitHub mrjohnmain/nina-config repository and that its default branch is up to date.');
+        }
         run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
         composerUpdateForManifestChange($root, $before, $after, $ninaDirty !== '' && $allowDirty);
         run(['bash', './compile'], $root);
         out('NINA configuration and dependencies updated successfully.');
         out('Review and commit composer.lock and package-lock.json.');
-        foreach (['composer.lock', 'package-lock.json'] as $filename) @unlink($backupDir . '/' . $filename);
+        foreach ($backupFiles as $filename) @unlink($backupDir . '/' . $filename);
         @rmdir($backupDir);
     } catch (Throwable $exception) {
         error('Update failed: ' . $exception->getMessage());
         error('Attempting to restore the previous configuration and dependency locks...');
         try {
-            run(['git', $configDirty !== '' ? 'reset' : 'reset', $configDirty !== '' ? '--keep' : '--hard', $oldCommit], $config);
-            run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
-            foreach ([
-                ['composer.lock', $hadComposerLock],
-                ['package-lock.json', $hadNpmLock],
-            ] as [$filename, $existed]) {
+            // Never use reset --hard here: even with --allow-dirty, preserve
+            // any work that existed before the update. --keep refuses to
+            // overwrite conflicting working-tree changes.
+            run(['git', 'reset', '--keep', $oldCommit], $config);
+            foreach ($backupFiles as $filename) {
                 $target = $root . '/' . $filename;
-                if ($existed) {
+                if ($backupState[$filename]) {
                     if (!copy($backupDir . '/' . $filename, $target)) {
                         throw new RuntimeException("Could not restore {$filename}");
                     }
@@ -440,9 +466,10 @@ function updateSite(bool $allowDirty = false): void
                     unlink($target);
                 }
             }
-            if ($hadComposerLock) run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
-            run(['bash', './compile'], $root);
-            foreach (['composer.lock', 'package-lock.json'] as $filename) @unlink($backupDir . '/' . $filename);
+            if ($backupState['composer.lock']) run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+            // Only rebuild if the managed compile script is available.
+            if (is_file($root . '/compile')) run(['bash', './compile'], $root);
+            foreach ($backupFiles as $filename) @unlink($backupDir . '/' . $filename);
             @rmdir($backupDir);
             error('Rollback completed. The previous configuration and lockfiles have been restored.');
         } catch (Throwable $rollbackError) {

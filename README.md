@@ -127,7 +127,10 @@ This does not discard local changes. A conflicting Git update may still fail. If
 `nina update`:
 
 - Checks both the managed `nina-config` checkout and any detected local Git checkout of `mrjohnmain/nina` for uncommitted or untracked changes.
-- Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it never resets, stashes or discards local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer also avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
+- Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it does not stash or discard local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
+- Recognises the former `mrjohnmain/nina-config` Bitbucket SSH/HTTPS remotes (including `ssh.bitbucket.org`) and switches `origin` to the canonical GitHub URL before fetching. Unknown remotes are never rewritten automatically.
+- Verifies that `scripts/sync-manifests.php` exists after fetching and before attempting dependency changes.
+- On failure, restores the site's manifest and lockfile backups and uses `git reset --keep` to return the config checkout to its previous commit. It never uses `git reset --hard` during update rollback; conflicting local changes cause rollback to stop safely and retain the backup directory.
 - Fetches the shared configuration's remote default branch and fast-forwards the local checkout to it. Sites do not select separate config branches or tags.
 - Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and the site's selected NINA package constraint.
 - Updates only changed direct Composer requirements (with their dependency graph), and refreshes `mrjohnmain/nina` so changes to its own dependency requirements are picked up.
