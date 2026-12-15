@@ -130,6 +130,85 @@ function assertManagedConfig(string $config): void
     }
 }
 
+/**
+ * Detach nina-config from the parent site's Git index without touching its
+ * working tree or repository history. The checkout remains independently
+ * updateable by this installer, but is no longer a submodule of the site.
+ */
+function detachConfigSubmodule(string $root, string $config): void
+{
+    if (!is_dir($config) || (!is_file($config . '/.git') && !is_dir($config . '/.git'))) {
+        fail('Cannot detach nina-config: its managed Git checkout is missing or invalid.');
+    }
+
+    $indexEntry = '';
+    try {
+        $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root);
+    } catch (Throwable $ignored) {
+        // An untracked/ignored checkout is already detached from the parent.
+    }
+
+    $isGitlink = preg_match('/^160000\s/m', $indexEntry) === 1;
+    $gitmodules = $root . '/.gitmodules';
+    $hasSubmoduleSection = false;
+    if (is_file($gitmodules)) {
+        $sections = @parse_ini_file($gitmodules, true, INI_SCANNER_RAW);
+        $hasSubmoduleSection = is_array($sections) && isset($sections['submodule "nina-config"']);
+    }
+
+    if ($isGitlink || $hasSubmoduleSection) {
+        out('Detaching nina-config from the site Git repository (preserving its checkout and history)...');
+
+        // --cached removes only the gitlink from the parent index. Do not run
+        // `git submodule deinit` or plain `git rm`: both can remove the worktree.
+        if ($isGitlink) {
+            run(['git', 'rm', '--cached', '-f', '--', 'nina-config'], $root);
+        }
+
+        if (is_file($gitmodules)) {
+            try {
+                run(['git', 'config', '-f', '.gitmodules', '--remove-section', 'submodule.nina-config'], $root);
+            } catch (Throwable $ignored) {
+                // The section may already have been removed in a partial migration.
+            }
+            $remaining = '';
+            try {
+                $remaining = capture(['git', 'config', '-f', '.gitmodules', '--get-regexp', '^submodule\.'], $root);
+            } catch (Throwable $ignored) {}
+            if ($remaining === '') {
+                // Remove the obsolete file from both the worktree and index.
+                @unlink($gitmodules);
+                try { run(['git', 'rm', '--cached', '-f', '--ignore-unmatch', '--', '.gitmodules'], $root); } catch (Throwable $ignored) {}
+            } else {
+                run(['git', 'add', '--', '.gitmodules'], $root);
+            }
+        }
+
+        // Remove only the parent repository's submodule registration. The
+        // repository data under .git/modules is retained for the checkout's
+        // existing .git pointer and is not discarded.
+        try { run(['git', 'config', '--remove-section', 'submodule.nina-config'], $root); } catch (Throwable $ignored) {}
+    }
+
+    $ignoreFile = $root . '/.gitignore';
+    $ignoreContents = is_file($ignoreFile) ? (string) file_get_contents($ignoreFile) : '';
+    $ignoreLines = preg_split('/\r?\n/', $ignoreContents);
+    $alreadyIgnored = false;
+    foreach ($ignoreLines as $line) {
+        if (trim($line) === '/nina-config/' || trim($line) === 'nina-config/' || trim($line) === 'nina-config') {
+            $alreadyIgnored = true;
+            break;
+        }
+    }
+    if (!$alreadyIgnored) {
+        $separator = $ignoreContents !== '' && !str_ends_with($ignoreContents, "\n") ? "\n" : '';
+        if (file_put_contents($ignoreFile, $ignoreContents . $separator . "/nina-config/\n") === false) {
+            fail('Could not add /nina-config/ to the site .gitignore.');
+        }
+        out('Added /nina-config/ to the site .gitignore.');
+    }
+}
+
 function readJson(string $path): array
 {
     if (!is_file($path)) return [];
@@ -266,22 +345,8 @@ function initSite(bool $existing = false, bool $dryRun = false): void
     }
 
     try {
-        if ($existing && is_file($config . '/.git')) {
-            $indexEntry = '';
-            try { $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root); } catch (Throwable $ignored) {}
-            if (str_contains($indexEntry, '160000')) {
-                $submoduleStatus = capture(['git', 'status', '--porcelain'], $config);
-                if ($submoduleStatus !== '') fail('The nina-config submodule has local changes. Commit or stash them before migration.');
-                out('Converting nina-config Git submodule to a normal managed checkout...');
-                run(['git', 'submodule', 'deinit', '-f', '--', 'nina-config'], $root);
-                run(['git', 'rm', '-f', '--', 'nina-config'], $root);
-                if (is_file($root . '/.gitmodules')) {
-                    try { run(['git', 'config', '-f', '.gitmodules', '--remove-section', 'submodule.nina-config'], $root); } catch (Throwable $ignored) {}
-                    run(['git', 'add', '.gitmodules'], $root);
-                }
-            } else {
-                fail('nina-config uses a .git file but is not a recognised submodule; convert it manually before migration.');
-            }
+        if ($existing && is_dir($config)) {
+            detachConfigSubmodule($root, $config);
         }
         if (!file_exists($config)) {
             out('Cloning centrally managed NINA configuration...');
@@ -413,6 +478,11 @@ function updateSite(bool $allowDirty = false): void
     $root = projectRoot();
     $config = configDirectory($root);
     assertManagedConfig($config);
+
+    // Existing installations may still record nina-config as a submodule.
+    // Detach it before checking its own worktree: parent-repo gitlink changes
+    // are migration state, not local modifications to the config checkout.
+    detachConfigSubmodule($root, $config);
 
     $dirtyCheckouts = [];
     $configDirty = checkoutChanges($config);

@@ -126,6 +126,7 @@ This does not discard local changes. A conflicting Git update may still fail. If
 
 `nina update`:
 
+- Migrates legacy `nina-config` submodules to an independently managed checkout before the update. It removes the submodule gitlink and registration from the parent site's Git metadata, preserves the existing `nina-config` working directory and repository history, and adds `/nina-config/` to the site's `.gitignore`. It does not run `git submodule deinit`, delete the checkout, or reset its contents. The migration is repeat-safe; the resulting `.gitignore` and parent Git metadata changes should be reviewed and committed with the site's other intentional changes.
 - Checks both the managed `nina-config` checkout and any detected local Git checkout of `mrjohnmain/nina` for uncommitted or untracked changes.
 - Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it does not stash or discard local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
 - Recognises the former `mrjohnmain/nina-config` Bitbucket SSH/HTTPS remotes (including `ssh.bitbucket.org`) and switches `origin` to the canonical GitHub URL before fetching. Unknown remotes are never rewritten automatically.
