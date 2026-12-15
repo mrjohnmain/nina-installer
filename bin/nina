@@ -3,7 +3,7 @@
 
 declare(strict_types=1);
 
-const DEFAULT_CONFIG_REPOSITORY = 'git@ssh.bitbucket.org:mrjohnmain/nina-config.git';
+const DEFAULT_CONFIG_REPOSITORY = 'git@github.com:mrjohnmain/nina-config.git';
 const LARAVEL_VERSION = '^13.0';
 const DEV_COMPOSER_FILE = 'composer.nina-dev.json';
 const DEV_LOCK_FILE = 'composer.nina-dev.lock';
@@ -136,7 +136,7 @@ function changedComposerPackages(array $before, array $after): array
     return $changed;
 }
 
-function composerUpdateForManifestChange(string $root, array $before, array $after): void
+function composerUpdateForManifestChange(string $root, array $before, array $after, bool $preserveDirtyNinaCheckout = false): void
 {
     $changed = changedComposerPackages($before, $after);
     $old = array_merge($before['require'] ?? [], $before['require-dev'] ?? []);
@@ -151,8 +151,12 @@ function composerUpdateForManifestChange(string $root, array $before, array $aft
 
     // Always refresh the main NINA package when the central configuration is updated.
     // Its own Composer requirements may have changed even if the root constraints did not.
-    if (isset($new['mrjohnmain/nina'])) {
+    if (isset($new['mrjohnmain/nina']) && !$preserveDirtyNinaCheckout) {
         $changed[] = 'mrjohnmain/nina';
+    }
+    if ($preserveDirtyNinaCheckout) {
+        $changed = array_values(array_diff($changed, ['mrjohnmain/nina']));
+        out('Preserving the dirty local NINA checkout: mrjohnmain/nina will not be explicitly updated during this run.');
     }
 
     $changed = array_values(array_unique(array_filter($changed, static fn (string $name): bool =>
@@ -317,19 +321,81 @@ function copyIfPresent(string $source, string $destination): bool
     return true;
 }
 
-function updateSite(): void
+
+/** Find a local Git checkout of the main NINA package, if one is installed. */
+function ninaPackageCheckout(string $root): ?string
+{
+    $candidates = [];
+    $vendorPackage = $root . '/vendor/mrjohnmain/nina';
+    if (is_dir($vendorPackage)) $candidates[] = $vendorPackage;
+
+    foreach ([$root . '/composer.json', $root . '/' . DEV_COMPOSER_FILE] as $manifestPath) {
+        $manifest = readJson($manifestPath);
+        foreach ($manifest['repositories'] ?? [] as $repository) {
+            if (($repository['type'] ?? null) !== 'path' || !is_string($repository['url'] ?? null)) continue;
+            $path = $repository['url'];
+            if (!str_ends_with(rtrim($path, '/'), '/nina') && basename(rtrim($path, '/')) !== 'nina') continue;
+            $candidates[] = str_starts_with($path, '/') ? $path : $root . '/' . $path;
+        }
+    }
+
+    $environmentPath = getenv('NINA_PACKAGE_PATH');
+    if ($environmentPath) $candidates[] = $environmentPath;
+
+    foreach (array_unique($candidates) as $candidate) {
+        $path = realpath($candidate);
+        if ($path === false || !is_file($path . '/composer.json')) continue;
+        $manifest = readJson($path . '/composer.json');
+        if (($manifest['name'] ?? null) !== 'mrjohnmain/nina') continue;
+        try {
+            $gitRoot = capture(['git', 'rev-parse', '--show-toplevel'], $path);
+            $gitRoot = realpath($gitRoot) ?: $gitRoot;
+            if ($gitRoot === $path) return $path;
+        } catch (Throwable $ignored) {
+            // A Composer dist install is not a Git checkout and has no local worktree to protect.
+        }
+    }
+    return null;
+}
+
+/** Return the porcelain status for a Git checkout, including untracked files. */
+function checkoutChanges(string $path): string
+{
+    return capture(['git', 'status', '--porcelain', '--untracked-files=normal'], $path);
+}
+
+function reportDirtyCheckout(string $label, string $status): void
+{
+    error("{$label} has uncommitted changes:");
+    foreach (preg_split('/\r?\n/', trim($status)) as $line) {
+        if ($line !== '') error('  ' . $line);
+    }
+}
+
+function updateSite(bool $allowDirty = false): void
 {
     $root = projectRoot();
     $config = configDirectory($root);
     assertManagedConfig($config);
 
-    if (is_file($root . '/' . DEV_COMPOSER_FILE)) {
-        fail('Local NINA development mode is enabled. Run "nina dev disable" before updating the managed site dependencies.');
+    $dirtyCheckouts = [];
+    $configDirty = checkoutChanges($config);
+    if ($configDirty !== '') $dirtyCheckouts['nina-config'] = $configDirty;
+
+    $ninaCheckout = ninaPackageCheckout($root);
+    $ninaDirty = $ninaCheckout !== null ? checkoutChanges($ninaCheckout) : '';
+    if ($ninaDirty !== '') $dirtyCheckouts['nina package (' . $ninaCheckout . ')'] = $ninaDirty;
+
+    if ($dirtyCheckouts !== []) {
+        foreach ($dirtyCheckouts as $label => $status) reportDirtyCheckout($label, $status);
+        if (!$allowDirty) {
+            fail('Update cancelled to protect local work. Commit or stash these changes, or rerun with --allow-dirty to bypass this check.');
+        }
+        error('WARNING: --allow-dirty was supplied. Local changes will be left in place; Git may still refuse the update if changes conflict.');
     }
 
-    $dirty = capture(['git', 'status', '--porcelain'], $config);
-    if ($dirty !== '') {
-        fail('nina-config has local changes. Commit or stash them before updating.');
+    if (is_file($root . '/' . DEV_COMPOSER_FILE)) {
+        fail('Local NINA development mode is enabled. The dirty-check has completed, but managed updates remain blocked. Run "nina dev disable" before updating the managed site dependencies.');
     }
 
     $configBranch = configDefaultBranch($config);
@@ -349,7 +415,7 @@ function updateSite(): void
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
         run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
-        composerUpdateForManifestChange($root, $before, $after);
+        composerUpdateForManifestChange($root, $before, $after, $ninaDirty !== '' && $allowDirty);
         run(['bash', './compile'], $root);
         out('NINA configuration and dependencies updated successfully.');
         out('Review and commit composer.lock and package-lock.json.');
@@ -359,7 +425,7 @@ function updateSite(): void
         error('Update failed: ' . $exception->getMessage());
         error('Attempting to restore the previous configuration and dependency locks...');
         try {
-            run(['git', 'reset', '--hard', $oldCommit], $config);
+            run(['git', $configDirty !== '' ? 'reset' : 'reset', $configDirty !== '' ? '--keep' : '--hard', $oldCommit], $config);
             run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
             foreach ([
                 ['composer.lock', $hadComposerLock],
@@ -504,7 +570,8 @@ Usage:
   nina init                  Initialise a new/incomplete NINA site
   nina init --existing       Migrate an existing Laravel site with a backup
   nina init --existing --dry-run  Preview an existing-site migration
-  nina update                Update central config and only affected Composer packages
+  nina update [--allow-dirty] Update central config and affected Composer packages
+                              --allow-dirty bypasses dirty-checks without discarding local changes
   nina status                Show configuration and development status
   nina package set <constraint>  Select this site's NINA Composer version/branch
   nina dev enable <path>     Link a local NINA package checkout
@@ -512,6 +579,7 @@ Usage:
 
 Environment:
   NINA_CONFIG_REPOSITORY     Override the nina-config Git repository URL
+  NINA_PACKAGE_PATH          Optional path to a local NINA package checkout to check
 TXT);
 }
 
@@ -534,7 +602,9 @@ try {
             initSite($existing, $dryRun);
             break;
         case 'update':
-            updateSite();
+            $unknown = array_values(array_diff(array_slice($argv, 2), ['--allow-dirty']));
+            if ($unknown !== []) fail('Unknown option(s) for nina update: ' . implode(', ', $unknown));
+            updateSite(in_array('--allow-dirty', $argv, true));
             break;
         case 'status':
             statusSite();

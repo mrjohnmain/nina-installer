@@ -13,7 +13,7 @@ The three repositories have separate responsibilities:
 ## Requirements
 
 - PHP 8.3 or later, with Composer
-- Git and SSH access to the private repositories
+- Git and SSH access to the private GitHub repositories
 - Node.js 22.12 or later and npm
 - A Laravel 13-compatible PHP environment for newly created sites
 - Composer's global `vendor/bin` directory on the shell `PATH`
@@ -116,14 +116,25 @@ cd /path/to/site
 nina update
 ```
 
+If you are deliberately working with local modifications in either repository, you can bypass the pre-flight check: 
+
+```bash
+nina update --allow-dirty
+```
+
+This does not discard local changes. A conflicting Git update may still fail. If the main NINA checkout is dirty, its package is left out of the explicit Composer update for that run; update it separately after committing or stashing the work. If an update fails after starting, rollback uses `git reset --keep` when `nina-config` was already dirty, rather than forcibly resetting the checkout. This preserves local changes where Git can safely move the branch; if it cannot, rollback stops and retains the backup for manual recovery.
+
 `nina update`:
 
-- Refuses to update a dirty `nina-config` checkout.
+- Checks both the managed `nina-config` checkout and any detected local Git checkout of `mrjohnmain/nina` for uncommitted or untracked changes.
+- Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it never resets, stashes or discards local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer also avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
 - Fetches the shared configuration's remote default branch and fast-forwards the local checkout to it. Sites do not select separate config branches or tags.
 - Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and the site's selected NINA package constraint.
 - Updates only changed direct Composer requirements (with their dependency graph), and refreshes `mrjohnmain/nina` so changes to its own dependency requirements are picked up.
 - Synchronises the npm lockfile when required, runs `npm ci`, and builds the frontend assets.
 - Backs up the previous config commit and Composer/npm lockfiles. If the update/build fails, it attempts to reset the config checkout, regenerate the previous manifests, restore the lockfiles, reinstall and rebuild.
+
+A normal Composer dist installation of `mrjohnmain/nina` is not a Git checkout and has no working-tree changes to check. When the package is available as a local Git checkout (for example, through the vendor symlink, a Composer path repository, or `NINA_PACKAGE_PATH`), that checkout is checked too. Local development mode remains separately protected: disable it before running a managed update.
 
 If rollback also fails, the command exits with status 2 and retains the backup files for manual recovery. After a successful update, review and commit `composer.lock` and `package-lock.json`. Do not deploy a failed update.
 
@@ -187,9 +198,9 @@ For testing another repository, set `NINA_CONFIG_REPOSITORY` before running `nin
 - **`zsh: command not found: nina`** — install the Composer global package and add Composer's global `bin-dir` to `PATH`.
 - **Composer cannot scan `database/seeds`** — ensure the shared `nina-config/composer.json` uses the current Laravel `database/seeders` conventions and no longer classmaps the obsolete `database/seeds` directory.
 - **Tailwind import cannot be resolved** — run `nina update` so the shared npm manifest installs `tailwindcss` and `@tailwindcss/vite`; the shared Vite config loads the Tailwind Vite plugin.
-- **`nina-config` has local changes** — inspect and commit/stash them before `nina update`. Do not discard unknown changes.
+- **`nina-config` or the local NINA package has changes** — inspect the listed files and commit/stash them before updating, or use `nina update --allow-dirty` when you intentionally want to proceed. The bypass does not remove changes.
 - **Composer/npm build fails** — retain the output and migration/update backup. Fix the underlying dependency or asset issue before deploying.
 
 ## Safety and rollout
 
-Test the CLI and migration against disposable sites first. Then migrate one non-critical existing site and verify its pages, queues, scheduled tasks, assets, Composer dependencies and deployment process before migrating production sites. Keep each site's lockfiles under version control. The installer does not make private VCS access, third-party package compatibility or production deployments automatic; those still require validation in the target environment.
+Test the CLI and migration against disposable sites first. Then migrate one non-critical existing site and verify its pages, queues, scheduled tasks, assets, Composer dependencies and deployment process before migrating production sites. Keep each site's lockfiles under version control. The installer does not make private GitHub access, third-party package compatibility or production deployments automatic; those still require validation in the target environment.
