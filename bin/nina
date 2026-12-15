@@ -3,7 +3,7 @@
 
 declare(strict_types=1);
 
-const DEFAULT_CONFIG_REPOSITORY = 'git@ssh.bitbucket.org:mrjohnmain/nina-config.git';
+const DEFAULT_CONFIG_REPOSITORY = 'git@github.com:mrjohnmain/nina-config.git';
 const LARAVEL_VERSION = '^13.0';
 const DEV_COMPOSER_FILE = 'composer.nina-dev.json';
 const DEV_LOCK_FILE = 'composer.nina-dev.lock';

@@ -6,10 +6,10 @@ from the NINA Laravel package and the centrally managed site configuration.
 
 ## Install
 
-For a private Bitbucket repository, configure Composer's global VCS repository once:
+For a private repository, configure Composer's global VCS repository once:
 
 ```bash
-composer global config repositories.nina-installer vcs git@ssh.bitbucket.org:mrjohnmain/nina-installer.git
+composer global config repositories.nina-installer vcs git@github.com:mrjohnmain/nina-installer.git
 composer global require mrjohnmain/nina-installer:dev-main
 ```
 
@@ -60,7 +60,7 @@ removes the local override and reinstalls from the normal site lockfile.
 
 ## Configuration repository
 
-The default configuration remote is `git@ssh.bitbucket.org:mrjohnmain/nina-config.git`.
+The default configuration remote is `git@github.com:mrjohnmain/nina-config.git`.
 Override it with `NINA_CONFIG_REPOSITORY` when testing another remote.
 
 This is a prototype. Validate it on disposable sites and with the actual private
