@@ -1,67 +1,195 @@
 # NINA Installer
 
-The NINA Installer is a small Composer package containing the `nina` CLI. It is
-intended to live in its own Git repository (`mrjohnmain/nina-installer`), separate
-from the NINA Laravel package and the centrally managed site configuration.
+The NINA Installer provides the `nina` command for creating, migrating and maintaining NINA-driven Laravel sites. It is intended to live in its own private repository, `mrjohnmain/nina-installer`.
 
-## Install
+The three repositories have separate responsibilities:
 
-For a private repository, configure Composer's global VCS repository once:
+- **`mrjohnmain/nina`** — the Laravel package and its PHP/frontend source.
+- **`mrjohnmain/nina-config`** — the single shared site configuration: Composer/npm dependency definitions, Vite configuration, build scripts and asset publishing.
+- **`mrjohnmain/nina-installer`** — the CLI that creates and maintains sites.
+
+`nina-config` is deliberately **not version-selected per site**. Every site follows the remote repository's default branch. This avoids configuration drift and means a central configuration fix is rolled out consistently when sites run `nina update`. The NINA Laravel package version is selected independently per site.
+
+## Requirements
+
+- PHP 8.3 or later, with Composer
+- Git and SSH access to the private repositories
+- Node.js 22.12 or later and npm
+- A Laravel 13-compatible PHP environment for newly created sites
+- Composer's global `vendor/bin` directory on the shell `PATH`
+
+## Install the CLI
+
+Configure the private VCS repository and install the package globally:
 
 ```bash
 composer global config repositories.nina-installer vcs git@github.com:mrjohnmain/nina-installer.git
 composer global require mrjohnmain/nina-installer:dev-main
 ```
 
-If the package is published to Packagist or a private Composer registry, the first
-repository configuration step is unnecessary.
+If the package is published to Packagist or a private Composer registry, use that repository instead. Confirm the command is available:
 
-Ensure Composer's global `vendor/bin` directory is on `PATH`.
+```bash
+which nina
+nina --help
+```
 
-## Commands
+If `nina` is not found, add the directory returned by this command to your `PATH`:
+
+```bash
+composer global config bin-dir --absolute
+```
+
+## Create a site
 
 ```bash
 nina new my-site
+```
+
+By default the site uses the `dev-main` Composer constraint for `mrjohnmain/nina`. Select a release or development branch when creating a test site:
+
+```bash
+nina new my-site --nina='^1.2'
+nina new my-site --nina='dev-develop'
+```
+
+The command creates a Laravel 13 project, clones `nina-config` as a normal Git checkout in `nina-config/` (not a submodule), generates the site's local Composer/npm manifests, installs dependencies and builds the frontend bundles. The destination must not already exist.
+
+After creation, configure `.env` and the database. Database migrations are never run automatically; run `php artisan migrate` when the database is ready.
+
+## Migrate an existing Laravel site
+
+Run the dry run first:
+
+```bash
+cd /path/to/existing-site
+nina init --existing --dry-run
+```
+
+Then, when the report is acceptable:
+
+```bash
+nina init --existing
+```
+
+The migration:
+
+1. Creates a timestamped `.nina-migration-backup-*` directory in the project root.
+2. Retains the existing Composer/npm lockfiles.
+3. Converts a recognised `nina-config` Git submodule into a normal managed checkout.
+4. Clones the shared configuration if it is not already present.
+5. Generates local `composer.json` and `package.json` files from the central manifests while preserving additional site-specific Composer/npm dependencies.
+6. Replaces the site's Vite/build entry points with the centrally managed versions (the originals are in the backup).
+7. Resolves Composer dependencies and builds the frontend assets.
+
+The migration is intentionally explicit. It does not run on a plain `nina init` command, and it does not run database migrations. Keep the backup until the site has been tested. If migration fails, the backup is retained; restore the affected files from it before retrying. A failed migration may also have changed the Git index when converting a submodule, so inspect `git status` before committing.
+
+The existing-site migration expects the site to be a Laravel application with a working `artisan` file. Review custom Vite plugins, custom build scripts and other bespoke tooling before migration: those files are backed up and replaced by the shared NINA versions. Site-specific Composer/npm packages are merged into the generated manifests, but custom scripts and Vite configuration require manual reconciliation.
+
+## Initialise or repair a site
+
+```bash
+cd /path/to/site
 nina init
-nina status
+```
+
+This is intended for a new/incomplete site or an already managed NINA checkout. It safely reapplies managed configuration and runs Composer/npm installation and the frontend build. It refuses to replace ordinary, non-symlink Vite/build files; use the explicit `--existing` migration for an existing site's first conversion.
+
+## Select the NINA Laravel package version
+
+Each site records its selected NINA package constraint in the root `nina.json` file. Change it with:
+
+```bash
+nina package set '^1.2'
+nina package set 'dev-develop'
+nina package set 'dev-feature/my-change'
+```
+
+The command regenerates the local Composer manifest and updates `mrjohnmain/nina` with its dependencies. It restores the previous state and lockfile if the Composer update fails. Commit `nina.json` and `composer.lock` together. The generated root `composer.json` is ignored by Git and should not be edited directly; `nina.json` is the durable source of the per-site package constraint.
+
+You can also select the constraint during creation with `nina new my-site --nina='dev-develop'`.
+
+## Update a site
+
+```bash
+cd /path/to/site
 nina update
+```
+
+`nina update`:
+
+- Refuses to update a dirty `nina-config` checkout.
+- Fetches the shared configuration's remote default branch and fast-forwards the local checkout to it. Sites do not select separate config branches or tags.
+- Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and the site's selected NINA package constraint.
+- Updates only changed direct Composer requirements (with their dependency graph), and refreshes `mrjohnmain/nina` so changes to its own dependency requirements are picked up.
+- Synchronises the npm lockfile when required, runs `npm ci`, and builds the frontend assets.
+- Backs up the previous config commit and Composer/npm lockfiles. If the update/build fails, it attempts to reset the config checkout, regenerate the previous manifests, restore the lockfiles, reinstall and rebuild.
+
+If rollback also fails, the command exits with status 2 and retains the backup files for manual recovery. After a successful update, review and commit `composer.lock` and `package-lock.json`. Do not deploy a failed update.
+
+The update command does not automatically run database migrations or deploy the site.
+
+## Inspect a site
+
+```bash
+nina status
+```
+
+This reports the site path, current `nina-config` branch/commit and dirty state, managed links, lockfile presence, local development mode and selected NINA package constraint.
+
+## Local NINA package development
+
+Use a local checkout of the NINA Laravel package without changing the production Composer manifest/lockfile:
+
+```bash
 nina dev enable /absolute/path/to/nina
+```
+
+This creates `composer.nina-dev.json` and `composer.nina-dev.lock`, using a Composer path repository with symlinked package source. Run Composer commands in this mode with the alternate manifest:
+
+```bash
+COMPOSER=composer.nina-dev.json composer install
+COMPOSER=composer.nina-dev.json composer update
+```
+
+Return to the site's normal lockfile:
+
+```bash
 nina dev disable
 ```
 
-`nina new` creates a Laravel 13 project, clones `nina-config` as a normal Git
-checkout (not a submodule), then runs its `init` script. Each site retains its own
-Composer and npm lockfiles.
+`nina update` and `nina package set` are blocked while local development mode is enabled. Disable it first.
 
-`nina init` reinitialises an existing NINA site/deployment checkout by cloning the
-managed configuration if it is absent and running its safe-link/install script. It
-refuses to replace ordinary Laravel root manifests; use `nina new` for a fresh site.
+## How the shared manifests work
 
-`nina update` fast-forwards the clean configuration checkout, compares the old and
-new Composer root requirements, and updates only changed direct packages (plus
-their dependency graph), and refreshes `mrjohnmain/nina` itself so package-level
-Composer dependency changes are picked up even when the root constraint is unchanged. If only non-dependency Composer metadata changed, it
-refreshes the lock metadata without updating package versions. The normal NINA
-compile script synchronises the npm lockfile only when the central npm manifest
-changes, runs `npm ci`, and builds the assets.
+`nina-config/composer.json` and `nina-config/package.json` are the central dependency definitions. Each site's root `composer.json` and `package.json` are generated local manifests rather than symlinks. This is intentional: it allows each site to select its own NINA package constraint and retain extra site-specific dependencies while central dependency changes continue to flow from `nina-config`.
 
-The update command backs up the site's Composer/npm lockfiles and previous config
-commit. If an update or build fails, it attempts to reset the config checkout,
-restore the lockfiles, reinstall the previous dependencies and rebuild. If rollback
-also fails, it exits with code 2 and reports the backup location for inspection.
+The root Composer/npm manifests are ignored by the site's Git repository. Commit the durable state and lockfiles instead:
 
-## Local NINA development
+- `nina.json` — per-site NINA package constraint and configuration policy.
+- `composer.lock` — exact PHP dependency versions.
+- `package-lock.json` — exact Node dependency versions.
 
-`nina dev enable /path/to/nina` creates an ignored local Composer manifest and lock
-file that use a Composer path repository with symlinked package source. It does not
-modify the centrally managed `composer.json` or production lockfile. Run Composer
-commands with `COMPOSER=composer.nina-dev.json` while in this mode. `nina dev disable`
-removes the local override and reinstalls from the normal site lockfile.
+The `vite.config.js`, `compile` and `publish` entry points are symlinks into `nina-config`. The managed checkout itself is ignored by the site repository and has its own Git history.
 
-## Configuration repository
+## Configuration repository and environment
 
-The default configuration remote is `git@github.com:mrjohnmain/nina-config.git`.
-Override it with `NINA_CONFIG_REPOSITORY` when testing another remote.
+Default remote:
 
-This is a prototype. Validate it on disposable sites and with the actual private
-repositories before installing it globally or using it on production sites.
+```text
+git@github.com:mrjohnmain/nina-config.git
+```
+
+For testing another repository, set `NINA_CONFIG_REPOSITORY` before running `nina new` or `nina init`. Normal sites should use the same official repository and its default branch.
+
+## Troubleshooting
+
+- **`zsh: command not found: nina`** — install the Composer global package and add Composer's global `bin-dir` to `PATH`.
+- **Composer cannot scan `database/seeds`** — ensure the shared `nina-config/composer.json` uses the current Laravel `database/seeders` conventions and no longer classmaps the obsolete `database/seeds` directory.
+- **Tailwind import cannot be resolved** — run `nina update` so the shared npm manifest installs `tailwindcss` and `@tailwindcss/vite`; the shared Vite config loads the Tailwind Vite plugin.
+- **`nina-config` has local changes** — inspect and commit/stash them before `nina update`. Do not discard unknown changes.
+- **Composer/npm build fails** — retain the output and migration/update backup. Fix the underlying dependency or asset issue before deploying.
+
+## Safety and rollout
+
+Test the CLI and migration against disposable sites first. Then migrate one non-critical existing site and verify its pages, queues, scheduled tasks, assets, Composer dependencies and deployment process before migrating production sites. Keep each site's lockfiles under version control. The installer does not make private VCS access, third-party package compatibility or production deployments automatic; those still require validation in the target environment.
