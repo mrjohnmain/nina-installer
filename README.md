@@ -71,13 +71,13 @@ The migration:
 
 1. Creates a timestamped `.nina-migration-backup-*` directory in the project root.
 2. Retains the existing Composer/npm lockfiles.
-3. Converts a recognised `nina-config` Git submodule into a normal managed checkout.
+3. Converts a registered `nina-config` submodule only when explicitly detached, and repairs the legacy orphaned-submodule metadata layout where `nina-config/.git` still points into the parent repository’s `.git/modules/nina-config`.
 4. Clones the shared configuration if it is not already present.
 5. Generates local `composer.json` and `package.json` files from the central manifests while preserving additional site-specific Composer/npm dependencies.
 6. Replaces the site's Vite/build entry points with the centrally managed versions (the originals are in the backup).
 7. Resolves Composer dependencies and builds the frontend assets.
 
-The migration is intentionally explicit. It does not run on a plain `nina init` command, and it does not run database migrations. Keep the backup until the site has been tested. If migration fails, the backup is retained; restore the affected files from it before retrying. A failed migration may also have changed the Git index when converting a submodule, so inspect `git status` before committing.
+The migration is intentionally explicit. It does not run on a plain `nina init` command, and it does not run database migrations. Keep the backup until the site has been tested. If migration fails, the backup is retained; restore the affected files from it before retrying. When repairing orphaned submodule metadata, the installer relocates only the verified `.git/modules/nina-config` repository into `nina-config/.git`; it preserves the checkout, branch, remote, commit history and working-tree changes. It refuses unrelated Git worktrees or ambiguous metadata.
 
 The existing-site migration expects the site to be a Laravel application with a working `artisan` file. Review custom Vite plugins, custom build scripts and other bespoke tooling before migration: those files are backed up and replaced by the shared NINA versions. Site-specific Composer/npm packages are merged into the generated manifests, but custom scripts and Vite configuration require manual reconciliation.
 

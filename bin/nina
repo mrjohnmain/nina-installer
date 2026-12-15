@@ -233,13 +233,104 @@ function clearCompiledViews(string $root): void
     run(['php', 'artisan', 'view:clear'], $root);
 }
 
+
+/**
+ * Convert the orphaned Git metadata left behind when a nina-config submodule
+ * was detached from the parent index/.gitmodules without relocating its Git
+ * directory. This is deliberately narrow: registered submodules and unrelated
+ * Git worktrees are not rewritten here.
+ */
+function convertOrphanedSubmoduleGitMetadata(string $root, string $config): bool
+{
+    $pointer = $config . '/.git';
+    if (!is_file($pointer) || is_link($pointer)) return false;
+
+    $contents = trim((string) file_get_contents($pointer));
+    if (!preg_match('/^gitdir:\s*(.+)$/i', $contents, $match)) return false;
+
+    $indexEntry = '';
+    try { $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root); } catch (Throwable $ignored) {}
+    if (preg_match('/^160000\s/m', $indexEntry)) return false;
+
+    $gitmodules = $root . '/.gitmodules';
+    if (is_file($gitmodules)) {
+        $sections = @parse_ini_file($gitmodules, true, INI_SCANNER_RAW);
+        if (is_array($sections) && isset($sections['submodule "nina-config"'])) return false;
+    }
+
+    $parentGitDir = capture(['git', 'rev-parse', '--absolute-git-dir'], $root);
+    $candidate = $match[1];
+    $metadataPath = str_starts_with($candidate, DIRECTORY_SEPARATOR)
+        ? $candidate
+        : dirname($pointer) . DIRECTORY_SEPARATOR . $candidate;
+    $metadataReal = realpath($metadataPath);
+    $modulesRoot = realpath($parentGitDir . '/modules');
+    $expectedMetadata = realpath($parentGitDir . '/modules/nina-config');
+
+    if ($metadataReal === false || $modulesRoot === false || $expectedMetadata === false
+        || $metadataReal !== $expectedMetadata
+        || !str_starts_with($metadataReal, rtrim($modulesRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR)) {
+        return false;
+    }
+
+    $topLevel = capture(['git', '-C', $config, 'rev-parse', '--show-toplevel']);
+    if (realpath($topLevel) !== realpath($config)) {
+        fail('The nina-config Git pointer resolves to a different working tree; refusing to relocate its metadata.');
+    }
+
+    $worktree = '';
+    try { $worktree = capture(['git', 'config', '--file', $metadataReal . '/config', '--get', 'core.worktree']); } catch (Throwable $ignored) {}
+    if ($worktree !== '') {
+        $resolvedWorktree = realpath($metadataReal . '/' . $worktree);
+        if ($resolvedWorktree !== realpath($config)) {
+            fail('The orphaned nina-config Git metadata points to a different worktree; refusing automatic conversion.');
+        }
+    }
+
+    $destination = $config . '/.git';
+    $pointerBackup = $config . '/.git.nina-migration-pointer';
+    if (file_exists($pointerBackup) || is_link($pointerBackup)) {
+        fail('A previous nina-config Git pointer backup exists; inspect it before retrying migration.');
+    }
+
+    out('Converting orphaned nina-config submodule metadata into a standalone Git repository...');
+    if (!rename($pointer, $pointerBackup)) {
+        fail('Could not temporarily move the nina-config Git pointer; no repository metadata was changed.');
+    }
+    if (!rename($metadataReal, $destination)) {
+        @rename($pointerBackup, $pointer);
+        fail('Could not relocate nina-config Git metadata; the original Git pointer was restored.');
+    }
+    @unlink($pointerBackup);
+
+    // The old relative worktree path is invalid after relocation. Remove it
+    // directly from the moved config file so Git need not resolve that path.
+    try {
+        run(['git', 'config', '--file', $destination . '/config', '--unset-all', 'core.worktree']);
+    } catch (Throwable $exception) {
+        // A missing key is harmless; other failures must not be hidden.
+        $check = proc_open(['git', 'config', '--file', $destination . '/config', '--get', 'core.worktree'], [0 => ['pipe','r'], 1 => ['pipe','w'], 2 => ['pipe','w']], $pipes);
+        if (is_resource($check)) {
+            fclose($pipes[0]); $value = stream_get_contents($pipes[1]); fclose($pipes[1]); fclose($pipes[2]); proc_close($check);
+            if (trim((string) $value) !== '') throw $exception;
+        }
+    }
+
+    $verifiedRoot = capture(['git', '-C', $config, 'rev-parse', '--show-toplevel']);
+    if (realpath($verifiedRoot) !== realpath($config)) {
+        fail('Git metadata was relocated, but the standalone checkout verification failed.');
+    }
+    out('nina-config Git metadata converted successfully; existing history and remote retained.');
+    return true;
+}
+
 function initSite(bool $existing = false, bool $dryRun = false): void
 {
     $root = projectRoot();
     $config = configDirectory($root);
 
     if (!$existing) {
-        foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $managedFile) {
+        foreach (['vite.config.js', 'compile', 'publish'] as $managedFile) {
             $path = $root . '/' . $managedFile;
             if (file_exists($path) && !is_link($path)) {
                 fail("Refusing to replace existing {$managedFile}. Use 'nina init --existing' to migrate with a backup.");
@@ -255,7 +346,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
             $path = $root . '/' . $file;
             out(sprintf('  %-20s %s', $file, !file_exists($path) && !is_link($path) ? 'absent' : (is_link($path) ? 'symlink (will be backed up/reconciled)' : 'present (will be backed up)')));
         }
-        out('The migration will link Composer/npm manifests and Vite config to nina-config, retain site-local lockfiles, create a timestamped backup, and rebuild assets.');
+        out('The migration will preserve extra Composer/npm dependencies, retain lockfiles, create a timestamped backup, and rebuild assets.');
         out('No files have been changed.');
         return;
     }
@@ -275,7 +366,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
             }
         }
         out('Migration backup created: ' . $backup);
-        foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $file) {
+        foreach (['vite.config.js', 'compile', 'publish'] as $file) {
             $path = $root . '/' . $file;
             if (is_file($path) || is_link($path)) unlink($path);
         }
@@ -285,18 +376,15 @@ function initSite(bool $existing = false, bool $dryRun = false): void
         if ($existing && is_file($config . '/.git')) {
             $indexEntry = '';
             try { $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root); } catch (Throwable $ignored) {}
-            if (str_contains($indexEntry, '160000')) {
-                $submoduleStatus = capture(['git', 'status', '--porcelain'], $config);
-                if ($submoduleStatus !== '') fail('The nina-config submodule has local changes. Commit or stash them before migration.');
-                out('Converting nina-config Git submodule to a normal managed checkout...');
-                run(['git', 'submodule', 'deinit', '-f', '--', 'nina-config'], $root);
-                run(['git', 'rm', '-f', '--', 'nina-config'], $root);
-                if (is_file($root . '/.gitmodules')) {
-                    try { run(['git', 'config', '-f', '.gitmodules', '--remove-section', 'submodule.nina-config'], $root); } catch (Throwable $ignored) {}
-                    run(['git', 'add', '.gitmodules'], $root);
+            $gitmodules = $root . '/.gitmodules';
+            $sections = is_file($gitmodules) ? @parse_ini_file($gitmodules, true, INI_SCANNER_RAW) : [];
+            $registered = is_array($sections) && isset($sections['submodule "nina-config"']);
+            if (!preg_match('/^160000\\s/m', $indexEntry) && !$registered) {
+                if (!convertOrphanedSubmoduleGitMetadata($root, $config)) {
+                    fail('nina-config uses a .git file, but its Git metadata is not a recognised orphaned submodule checkout; refusing to modify it.');
                 }
             } else {
-                fail('nina-config uses a .git file but is not a recognised submodule; convert it manually before migration.');
+                fail('nina-config is still registered as a Git submodule. Detach it from the parent repository before migration.');
             }
         }
         if (!file_exists($config)) {
@@ -479,7 +567,7 @@ function updateSite(bool $allowDirty = false): void
 
     try {
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
-        run(['php', 'nina-config/scripts/sync-manifests.php', '--replace-existing'], $root);
+        run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
         // Managed Composer updates must not operate on the shared NINA Git
         // checkout through a legacy vendor symlink. Detach the link itself;
@@ -505,13 +593,6 @@ function updateSite(bool $allowDirty = false): void
                 // Remove symlinks before restoring bytes: copy() follows a target
                 // symlink and could otherwise overwrite a file inside nina-config.
                 if (is_link($target)) unlink($target);
-                if (in_array($filename, ['composer.json', 'package.json'], true)) {
-                    $centralTarget = 'nina-config/' . $filename;
-                    if (!is_file($root . '/' . $centralTarget) || !symlink($centralTarget, $target)) {
-                        throw new RuntimeException("Could not restore managed symlink {$filename}");
-                    }
-                    continue;
-                }
                 if ($backupState[$filename]) {
                     if (!copy($backupDir . '/' . $filename, $target)) {
                         throw new RuntimeException("Could not restore {$filename}");
@@ -569,8 +650,7 @@ function statusSite(): void
     foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $file) {
         $path = $root . '/' . $file;
         if (in_array($file, ['composer.json', 'package.json'], true)) {
-            $target = is_link($path) ? readlink($path) : false;
-            $description = $target === false ? 'NOT LINKED' : '-> ' . $target;
+            $description = is_file($path) ? 'generated local manifest' : 'missing';
         } else {
             $target = is_link($path) ? readlink($path) : false;
             $description = $target === false ? 'NOT LINKED' : '-> ' . $target;
@@ -604,10 +684,10 @@ function packageSet(string $constraint): void
 
     try {
         file_put_contents($statePath, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
-        run(['php', 'nina-config/scripts/sync-manifests.php', '--replace-existing'], $root);
+        run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         run(['composer', 'update', 'mrjohnmain/nina', '--with-all-dependencies', '--no-interaction', '--prefer-dist'], $root);
         out('NINA package constraint set to ' . $constraint . '.');
-        out('Commit composer.lock. composer.json is a symlink to nina-config/composer.json.');
+        out('Commit nina.json and composer.lock together. composer.json is generated and ignored.');
     } catch (Throwable $e) {
         if ($oldState === null) @unlink($statePath); else file_put_contents($statePath, $oldState);
         if ($oldManifest !== null) file_put_contents($root . '/composer.json', $oldManifest);
