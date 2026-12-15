@@ -239,7 +239,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
     $config = configDirectory($root);
 
     if (!$existing) {
-        foreach (['vite.config.js', 'compile', 'publish'] as $managedFile) {
+        foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $managedFile) {
             $path = $root . '/' . $managedFile;
             if (file_exists($path) && !is_link($path)) {
                 fail("Refusing to replace existing {$managedFile}. Use 'nina init --existing' to migrate with a backup.");
@@ -255,7 +255,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
             $path = $root . '/' . $file;
             out(sprintf('  %-20s %s', $file, !file_exists($path) && !is_link($path) ? 'absent' : (is_link($path) ? 'symlink (will be backed up/reconciled)' : 'present (will be backed up)')));
         }
-        out('The migration will preserve extra Composer/npm dependencies, retain lockfiles, create a timestamped backup, and rebuild assets.');
+        out('The migration will link Composer/npm manifests and Vite config to nina-config, retain site-local lockfiles, create a timestamped backup, and rebuild assets.');
         out('No files have been changed.');
         return;
     }
@@ -275,7 +275,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
             }
         }
         out('Migration backup created: ' . $backup);
-        foreach (['vite.config.js', 'compile', 'publish'] as $file) {
+        foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $file) {
             $path = $root . '/' . $file;
             if (is_file($path) || is_link($path)) unlink($path);
         }
@@ -479,7 +479,7 @@ function updateSite(bool $allowDirty = false): void
 
     try {
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
-        run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
+        run(['php', 'nina-config/scripts/sync-manifests.php', '--replace-existing'], $root);
         $after = readJson($root . '/composer.json');
         // Managed Composer updates must not operate on the shared NINA Git
         // checkout through a legacy vendor symlink. Detach the link itself;
@@ -505,6 +505,13 @@ function updateSite(bool $allowDirty = false): void
                 // Remove symlinks before restoring bytes: copy() follows a target
                 // symlink and could otherwise overwrite a file inside nina-config.
                 if (is_link($target)) unlink($target);
+                if (in_array($filename, ['composer.json', 'package.json'], true)) {
+                    $centralTarget = 'nina-config/' . $filename;
+                    if (!is_file($root . '/' . $centralTarget) || !symlink($centralTarget, $target)) {
+                        throw new RuntimeException("Could not restore managed symlink {$filename}");
+                    }
+                    continue;
+                }
                 if ($backupState[$filename]) {
                     if (!copy($backupDir . '/' . $filename, $target)) {
                         throw new RuntimeException("Could not restore {$filename}");
@@ -562,7 +569,8 @@ function statusSite(): void
     foreach (['composer.json', 'package.json', 'vite.config.js', 'compile', 'publish'] as $file) {
         $path = $root . '/' . $file;
         if (in_array($file, ['composer.json', 'package.json'], true)) {
-            $description = is_file($path) ? 'generated local manifest' : 'missing';
+            $target = is_link($path) ? readlink($path) : false;
+            $description = $target === false ? 'NOT LINKED' : '-> ' . $target;
         } else {
             $target = is_link($path) ? readlink($path) : false;
             $description = $target === false ? 'NOT LINKED' : '-> ' . $target;
@@ -596,10 +604,10 @@ function packageSet(string $constraint): void
 
     try {
         file_put_contents($statePath, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
-        run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
+        run(['php', 'nina-config/scripts/sync-manifests.php', '--replace-existing'], $root);
         run(['composer', 'update', 'mrjohnmain/nina', '--with-all-dependencies', '--no-interaction', '--prefer-dist'], $root);
         out('NINA package constraint set to ' . $constraint . '.');
-        out('Commit nina.json and composer.lock together. composer.json is generated and ignored.');
+        out('Commit composer.lock. composer.json is a symlink to nina-config/composer.json.');
     } catch (Throwable $e) {
         if ($oldState === null) @unlink($statePath); else file_put_contents($statePath, $oldState);
         if ($oldManifest !== null) file_put_contents($root . '/composer.json', $oldManifest);
