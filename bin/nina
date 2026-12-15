@@ -202,6 +202,21 @@ function composerUpdateForManifestChange(string $root, array $before, array $aft
     run($command, $root);
 }
 
+/**
+ * Remove stale Blade templates so PHP regenerates them under the PHP runtime
+ * identity. The CLI account need not own individual compiled files; it only
+ * needs permission to clear the views directory.
+ */
+function clearCompiledViews(string $root): void
+{
+    if (!is_file($root . '/artisan')) {
+        throw new RuntimeException('Cannot clear compiled Blade views: Laravel artisan file is missing.');
+    }
+
+    out('Clearing compiled Blade views so the PHP runtime can regenerate them with correct ownership...');
+    run(['php', 'artisan', 'view:clear'], $root);
+}
+
 function initSite(bool $existing = false, bool $dryRun = false): void
 {
     $root = projectRoot();
@@ -279,6 +294,7 @@ function initSite(bool $existing = false, bool $dryRun = false): void
         $currentBranch = capture(['git', 'branch', '--show-current'], $config);
         if ($currentBranch !== $defaultBranch) run(['git', 'checkout', $defaultBranch], $config);
         run(['bash', 'nina-config/init'], $root, $existing ? ['NINA_EXISTING_MIGRATION' => '1'] : []);
+        if ($existing) clearCompiledViews($root);
         out('NINA site initialisation completed.');
         if ($backup !== null) out('Migration backup retained at: ' . $backup);
     } catch (Throwable $exception) {
@@ -423,6 +439,14 @@ function updateSite(bool $allowDirty = false): void
     if ($currentBranch !== $configBranch) {
         run(['git', 'checkout', $configBranch], $config);
     }
+    // Validate the fetched target before changing the checkout or site manifests.
+    // This catches installer/config version mismatches without requiring a rollback.
+    try {
+        run(['git', 'cat-file', '-e', 'origin/' . $configBranch . ':scripts/sync-manifests.php'], $config);
+    } catch (Throwable $exception) {
+        throw new RuntimeException('The fetched nina-config default branch is missing scripts/sync-manifests.php. No site files have been changed; check the GitHub repository and default branch.');
+    }
+
     $oldCommit = capture(['git', 'rev-parse', 'HEAD'], $config);
     $before = readJson($root . '/composer.json');
     $backupDir = sys_get_temp_dir() . '/nina-update-' . bin2hex(random_bytes(6));
@@ -436,13 +460,10 @@ function updateSite(bool $allowDirty = false): void
 
     try {
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
-        $syncScript = $config . '/scripts/sync-manifests.php';
-        if (!is_file($syncScript)) {
-            throw new RuntimeException('The updated nina-config checkout is missing scripts/sync-manifests.php. Check that origin points to the current GitHub mrjohnmain/nina-config repository and that its default branch is up to date.');
-        }
         run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
         composerUpdateForManifestChange($root, $before, $after, $ninaDirty !== '' && $allowDirty);
+        clearCompiledViews($root);
         run(['bash', './compile'], $root);
         out('NINA configuration and dependencies updated successfully.');
         out('Review and commit composer.lock and package-lock.json.');
@@ -467,6 +488,7 @@ function updateSite(bool $allowDirty = false): void
                 }
             }
             if ($backupState['composer.lock']) run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+            clearCompiledViews($root);
             // Only rebuild if the managed compile script is available.
             if (is_file($root . '/compile')) run(['bash', './compile'], $root);
             foreach ($backupFiles as $filename) @unlink($backupDir . '/' . $filename);

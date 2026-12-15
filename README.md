@@ -129,13 +129,23 @@ This does not discard local changes. A conflicting Git update may still fail. If
 - Checks both the managed `nina-config` checkout and any detected local Git checkout of `mrjohnmain/nina` for uncommitted or untracked changes.
 - Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it does not stash or discard local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
 - Recognises the former `mrjohnmain/nina-config` Bitbucket SSH/HTTPS remotes (including `ssh.bitbucket.org`) and switches `origin` to the canonical GitHub URL before fetching. Unknown remotes are never rewritten automatically.
-- Verifies that `scripts/sync-manifests.php` exists after fetching and before attempting dependency changes.
+- Fetches the remote default branch and verifies that its `scripts/sync-manifests.php` exists before changing the local checkout or site manifests. A missing script stops the update before site files are changed.
 - On failure, restores the site's manifest and lockfile backups and uses `git reset --keep` to return the config checkout to its previous commit. It never uses `git reset --hard` during update rollback; conflicting local changes cause rollback to stop safely and retain the backup directory.
 - Fetches the shared configuration's remote default branch and fast-forwards the local checkout to it. Sites do not select separate config branches or tags.
 - Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and the site's selected NINA package constraint.
 - Updates only changed direct Composer requirements (with their dependency graph), and refreshes `mrjohnmain/nina` so changes to its own dependency requirements are picked up.
-- Synchronises the npm lockfile when required, runs `npm ci`, and builds the frontend assets.
-- Backs up the previous config commit and Composer/npm lockfiles. If the update/build fails, it attempts to reset the config checkout, regenerate the previous manifests, restore the lockfiles, reinstall and rebuild.
+- Clears compiled Blade views after dependency updates, allowing the PHP runtime to regenerate them under its own effective user identity, then synchronises the npm lockfile when required, runs `npm ci`, and builds the frontend assets.
+- Backs up the previous config commit and Composer/npm lockfiles. If the update/build fails, it attempts to reset the config checkout, regenerate the previous manifests, restore the lockfiles, reinstall, clear compiled views and rebuild.
+
+
+
+### Laravel runtime file ownership
+
+The installer does not hardcode web-server account names and does not recursively `chown` or `chmod` the site's runtime directories. The account running the updater may differ from the PHP-FPM/FrankenPHP worker account, and group write permission alone does not allow a process to set arbitrary modification timestamps on files owned by another user.
+
+After a managed update (and after an existing-site migration), NINA runs `php artisan view:clear`. This removes stale compiled Blade templates; the next web request regenerates them as the actual PHP runtime user. The update also clears compiled views during rollback. The runtime account must have permission to create files in Laravel's writable directories, and the updater must be able to clear the compiled-views directory. If that operation fails, the update is treated as failed rather than silently ignoring the problem.
+
+Do not solve this by applying blanket recursive permissions to the whole site. Configure the deployment's writable-directory ownership/group policy for `storage` and `bootstrap/cache` according to the actual PHP runtime and deployment user. This works with `_www`, `www-data`, `frankenphp`, and other account names without embedding those names in the installer.
 
 A normal Composer dist installation of `mrjohnmain/nina` is not a Git checkout and has no working-tree changes to check. When the package is available as a local Git checkout (for example, through the vendor symlink, a Composer path repository, or `NINA_PACKAGE_PATH`), that checkout is checked too. Local development mode remains separately protected: disable it before running a managed update.
 
@@ -202,6 +212,7 @@ For testing another repository, set `NINA_CONFIG_REPOSITORY` before running `nin
 - **Composer cannot scan `database/seeds`** — ensure the shared `nina-config/composer.json` uses the current Laravel `database/seeders` conventions and no longer classmaps the obsolete `database/seeds` directory.
 - **Tailwind import cannot be resolved** — run `nina update` so the shared npm manifest installs `tailwindcss` and `@tailwindcss/vite`; the shared Vite config loads the Tailwind Vite plugin.
 - **`nina-config` or the local NINA package has changes** — inspect the listed files and commit/stash them before updating, or use `nina update --allow-dirty` when you intentionally want to proceed. The bypass does not remove changes.
+- **Blade `touch(): Utime failed: Operation not permitted` after an update** — run `php artisan view:clear` and reload the site so PHP regenerates compiled views under its own runtime identity. The current installer does this automatically after updates. Ensure the PHP runtime can create files in `storage/framework/views`; do not rely on group-write permission to change timestamps on files owned by another user.
 - **Composer/npm build fails** — retain the output and migration/update backup. Fix the underlying dependency or asset issue before deploying.
 
 ## Safety and rollout
