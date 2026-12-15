@@ -8,7 +8,7 @@ The three repositories have separate responsibilities:
 - **`mrjohnmain/nina-config`** — the single shared site configuration: Composer/npm dependency definitions, Vite configuration, build scripts and asset publishing.
 - **`mrjohnmain/nina-installer`** — the CLI that creates and maintains sites.
 
-`nina-config` is deliberately **not version-selected per site**. Every site follows the remote repository's default branch. This avoids configuration drift and means a central configuration fix is rolled out consistently when sites run `nina update`. The NINA Laravel package version is selected independently per site.
+`nina-config` is deliberately **not version-selected per site**. Every site follows the remote repository's default branch. This avoids configuration drift and means a central configuration fix is rolled out consistently when sites run `nina update`. The NINA Laravel package is also centrally pinned: every managed site uses the `dev-main` branch.
 
 ## Requirements
 
@@ -46,12 +46,7 @@ composer global config bin-dir --absolute
 nina new my-site
 ```
 
-By default the site uses the `dev-main` Composer constraint for `mrjohnmain/nina`. Select a release or development branch when creating a test site:
-
-```bash
-nina new my-site --nina='^1.2'
-nina new my-site --nina='dev-develop'
-```
+Every site uses the `dev-main` Composer constraint for `mrjohnmain/nina`. Per-site NINA branch/version selection is not supported.
 
 The command creates a Laravel 13 project, clones `nina-config` as a normal Git checkout in `nina-config/` (not a submodule), generates the site's local Composer/npm manifests, installs dependencies and builds the frontend bundles. The destination must not already exist.
 
@@ -95,20 +90,6 @@ nina init
 
 This is intended for a new/incomplete site or an already managed NINA checkout. It safely reapplies managed configuration and runs Composer/npm installation and the frontend build. It refuses to replace ordinary, non-symlink Vite/build files; use the explicit `--existing` migration for an existing site's first conversion.
 
-## Select the NINA Laravel package version
-
-Each site records its selected NINA package constraint in the root `nina.json` file. Change it with:
-
-```bash
-nina package set '^1.2'
-nina package set 'dev-develop'
-nina package set 'dev-feature/my-change'
-```
-
-The command regenerates the local Composer manifest and updates `mrjohnmain/nina` with its dependencies. It restores the previous state and lockfile if the Composer update fails. Commit `nina.json` and `composer.lock` together. The generated root `composer.json` is ignored by Git and should not be edited directly; `nina.json` is the durable source of the per-site package constraint.
-
-You can also select the constraint during creation with `nina new my-site --nina='dev-develop'`.
-
 ## Update a site
 
 ```bash
@@ -122,21 +103,20 @@ If you are deliberately working with local modifications in either repository, y
 nina update --allow-dirty
 ```
 
-This does not discard local changes. A conflicting Git update may still fail. If the main NINA checkout is dirty, its package is left out of the explicit Composer update for that run; update it separately after committing or stashing the work. If an update fails after starting, rollback uses `git reset --keep` when `nina-config` was already dirty, rather than forcibly resetting the checkout. This preserves local changes where Git can safely move the branch; if it cannot, rollback stops and retains the backup for manual recovery.
+This does not discard local changes. A conflicting Git update may still fail. A dirty local NINA checkout is never reset, cleaned, checked out or pulled by the installer. Composer still reconciles the site lockfile to the centrally pinned `dev-main` package reference. If an update fails, rollback restores the original manifests, lockfiles and `nina.json`, then uses `git reset --keep` to return the config checkout to its previous commit. It validates the restored Composer lockfile before attempting an install; an already-inconsistent legacy lockfile is restored without running Composer against it.
 
 `nina update`:
 
-- Migrates legacy `nina-config` submodules to an independently managed checkout before the update. It removes the submodule gitlink and registration from the parent site's Git metadata, preserves the existing `nina-config` working directory and repository history, and adds `/nina-config/` to the site's `.gitignore`. It does not run `git submodule deinit`, delete the checkout, or reset its contents. The migration is repeat-safe; the resulting `.gitignore` and parent Git metadata changes should be reviewed and committed with the site's other intentional changes.
 - Checks both the managed `nina-config` checkout and any detected local Git checkout of `mrjohnmain/nina` for uncommitted or untracked changes.
-- Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it does not stash or discard local changes, and Git can still reject a conflicting pull. If a dirty local NINA Git checkout is detected, the installer avoids explicitly updating `mrjohnmain/nina` during that run so Composer does not replace that checkout.
+- Refuses to update when either checkout is dirty, unless `--allow-dirty` is supplied. The bypass only skips this pre-flight check; it does not stash or discard local changes, and Git can still reject a conflicting pull. A dirty local NINA checkout is never modified by Git operations; Composer still updates the site's lock reference to `dev-main`.
 - Recognises the former `mrjohnmain/nina-config` Bitbucket SSH/HTTPS remotes (including `ssh.bitbucket.org`) and switches `origin` to the canonical GitHub URL before fetching. Unknown remotes are never rewritten automatically.
 - Fetches the remote default branch and verifies that its `scripts/sync-manifests.php` exists before changing the local checkout or site manifests. A missing script stops the update before site files are changed.
 - On failure, restores the site's manifest and lockfile backups and uses `git reset --keep` to return the config checkout to its previous commit. It never uses `git reset --hard` during update rollback; conflicting local changes cause rollback to stop safely and retain the backup directory.
 - Fetches the shared configuration's remote default branch and fast-forwards the local checkout to it. Sites do not select separate config branches or tags.
-- Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and the site's selected NINA package constraint.
-- Updates only changed direct Composer requirements (with their dependency graph), and refreshes `mrjohnmain/nina` so changes to its own dependency requirements are picked up.
+- Regenerates the site's local Composer/npm manifests from the shared manifests, retaining site-specific extra dependencies and enforcing the central `dev-main` NINA package constraint.
+- Updates changed direct Composer requirements (with their dependency graph) and always explicitly updates `mrjohnmain/nina` to refresh its `dev-main` lock reference, including when a local NINA checkout is dirty.
 - Clears compiled Blade views after dependency updates, allowing the PHP runtime to regenerate them under its own effective user identity, then synchronises the npm lockfile when required, runs `npm ci`, and builds the frontend assets.
-- Backs up the previous config commit and Composer/npm lockfiles. If the update/build fails, it attempts to reset the config checkout, regenerate the previous manifests, restore the lockfiles, reinstall, clear compiled views and rebuild.
+- Backs up the previous config commit, manifests, `nina.json` and Composer/npm lockfiles. If the update/build fails, it restores those files and the previous config commit. Composer is only reinstalled if a dry-run confirms the restored manifest/lockfile pair is valid; this avoids making a pre-existing legacy lockfile mismatch worse.
 
 
 
@@ -160,7 +140,7 @@ The update command does not automatically run database migrations or deploy the 
 nina status
 ```
 
-This reports the site path, current `nina-config` branch/commit and dirty state, managed links, lockfile presence, local development mode and selected NINA package constraint.
+This reports the site path, current `nina-config` branch/commit and dirty state, managed links, lockfile presence, local development mode and centrally pinned NINA package constraint (`dev-main`).
 
 ## Local NINA package development
 
@@ -183,15 +163,15 @@ Return to the site's normal lockfile:
 nina dev disable
 ```
 
-`nina update` and `nina package set` are blocked while local development mode is enabled. Disable it first.
+`nina update` is blocked while local development mode is enabled. Disable it first.
 
 ## How the shared manifests work
 
-`nina-config/composer.json` and `nina-config/package.json` are the central dependency definitions. Each site's root `composer.json` and `package.json` are generated local manifests rather than symlinks. This is intentional: it allows each site to select its own NINA package constraint and retain extra site-specific dependencies while central dependency changes continue to flow from `nina-config`.
+`nina-config/composer.json` and `nina-config/package.json` are the central dependency definitions. Each site's root `composer.json` and `package.json` are generated local manifests rather than symlinks. This is intentional: it allows each site to retain extra site-specific dependencies while central dependency changes continue to flow from `nina-config`. The NINA package requirement itself is always forced to `dev-main`.
 
 The root Composer/npm manifests are ignored by the site's Git repository. Commit the durable state and lockfiles instead:
 
-- `nina.json` — per-site NINA package constraint and configuration policy.
+- `nina.json` — configuration policy and legacy package-selection state; managed sites normalise the package constraint to `dev-main`.
 - `composer.lock` — exact PHP dependency versions.
 - `package-lock.json` — exact Node dependency versions.
 

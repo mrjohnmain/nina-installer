@@ -130,85 +130,6 @@ function assertManagedConfig(string $config): void
     }
 }
 
-/**
- * Detach nina-config from the parent site's Git index without touching its
- * working tree or repository history. The checkout remains independently
- * updateable by this installer, but is no longer a submodule of the site.
- */
-function detachConfigSubmodule(string $root, string $config): void
-{
-    if (!is_dir($config) || (!is_file($config . '/.git') && !is_dir($config . '/.git'))) {
-        fail('Cannot detach nina-config: its managed Git checkout is missing or invalid.');
-    }
-
-    $indexEntry = '';
-    try {
-        $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root);
-    } catch (Throwable $ignored) {
-        // An untracked/ignored checkout is already detached from the parent.
-    }
-
-    $isGitlink = preg_match('/^160000\s/m', $indexEntry) === 1;
-    $gitmodules = $root . '/.gitmodules';
-    $hasSubmoduleSection = false;
-    if (is_file($gitmodules)) {
-        $sections = @parse_ini_file($gitmodules, true, INI_SCANNER_RAW);
-        $hasSubmoduleSection = is_array($sections) && isset($sections['submodule "nina-config"']);
-    }
-
-    if ($isGitlink || $hasSubmoduleSection) {
-        out('Detaching nina-config from the site Git repository (preserving its checkout and history)...');
-
-        // --cached removes only the gitlink from the parent index. Do not run
-        // `git submodule deinit` or plain `git rm`: both can remove the worktree.
-        if ($isGitlink) {
-            run(['git', 'rm', '--cached', '-f', '--', 'nina-config'], $root);
-        }
-
-        if (is_file($gitmodules)) {
-            try {
-                run(['git', 'config', '-f', '.gitmodules', '--remove-section', 'submodule.nina-config'], $root);
-            } catch (Throwable $ignored) {
-                // The section may already have been removed in a partial migration.
-            }
-            $remaining = '';
-            try {
-                $remaining = capture(['git', 'config', '-f', '.gitmodules', '--get-regexp', '^submodule\.'], $root);
-            } catch (Throwable $ignored) {}
-            if ($remaining === '') {
-                // Remove the obsolete file from both the worktree and index.
-                @unlink($gitmodules);
-                try { run(['git', 'rm', '--cached', '-f', '--ignore-unmatch', '--', '.gitmodules'], $root); } catch (Throwable $ignored) {}
-            } else {
-                run(['git', 'add', '--', '.gitmodules'], $root);
-            }
-        }
-
-        // Remove only the parent repository's submodule registration. The
-        // repository data under .git/modules is retained for the checkout's
-        // existing .git pointer and is not discarded.
-        try { run(['git', 'config', '--remove-section', 'submodule.nina-config'], $root); } catch (Throwable $ignored) {}
-    }
-
-    $ignoreFile = $root . '/.gitignore';
-    $ignoreContents = is_file($ignoreFile) ? (string) file_get_contents($ignoreFile) : '';
-    $ignoreLines = preg_split('/\r?\n/', $ignoreContents);
-    $alreadyIgnored = false;
-    foreach ($ignoreLines as $line) {
-        if (trim($line) === '/nina-config/' || trim($line) === 'nina-config/' || trim($line) === 'nina-config') {
-            $alreadyIgnored = true;
-            break;
-        }
-    }
-    if (!$alreadyIgnored) {
-        $separator = $ignoreContents !== '' && !str_ends_with($ignoreContents, "\n") ? "\n" : '';
-        if (file_put_contents($ignoreFile, $ignoreContents . $separator . "/nina-config/\n") === false) {
-            fail('Could not add /nina-config/ to the site .gitignore.');
-        }
-        out('Added /nina-config/ to the site .gitignore.');
-    }
-}
-
 function readJson(string $path): array
 {
     if (!is_file($path)) return [];
@@ -235,7 +156,7 @@ function changedComposerPackages(array $before, array $after): array
     return $changed;
 }
 
-function composerUpdateForManifestChange(string $root, array $before, array $after, bool $preserveDirtyNinaCheckout = false): void
+function composerUpdateForManifestChange(string $root, array $before, array $after): void
 {
     $changed = changedComposerPackages($before, $after);
     $old = array_merge($before['require'] ?? [], $before['require-dev'] ?? []);
@@ -248,15 +169,12 @@ function composerUpdateForManifestChange(string $root, array $before, array $aft
         $changed = array_keys($new);
     }
 
-    // Always refresh the main NINA package when the central configuration is updated.
-    // Its own Composer requirements may have changed even if the root constraints did not.
-    if (isset($new['mrjohnmain/nina']) && !$preserveDirtyNinaCheckout) {
-        $changed[] = 'mrjohnmain/nina';
+    // NINA is centrally pinned to dev-main. Always refresh its lock reference,
+    // even when the local package checkout contains uncommitted source changes.
+    if (($new['mrjohnmain/nina'] ?? null) !== 'dev-main') {
+        throw new RuntimeException('The generated Composer manifest must require mrjohnmain/nina at dev-main.');
     }
-    if ($preserveDirtyNinaCheckout) {
-        $changed = array_values(array_diff($changed, ['mrjohnmain/nina']));
-        out('Preserving the dirty local NINA checkout: mrjohnmain/nina will not be explicitly updated during this run.');
-    }
+    $changed[] = 'mrjohnmain/nina';
 
     $changed = array_values(array_unique(array_filter($changed, static fn (string $name): bool =>
         $name !== 'php'
@@ -345,8 +263,22 @@ function initSite(bool $existing = false, bool $dryRun = false): void
     }
 
     try {
-        if ($existing && is_dir($config)) {
-            detachConfigSubmodule($root, $config);
+        if ($existing && is_file($config . '/.git')) {
+            $indexEntry = '';
+            try { $indexEntry = capture(['git', 'ls-files', '--stage', '--', 'nina-config'], $root); } catch (Throwable $ignored) {}
+            if (str_contains($indexEntry, '160000')) {
+                $submoduleStatus = capture(['git', 'status', '--porcelain'], $config);
+                if ($submoduleStatus !== '') fail('The nina-config submodule has local changes. Commit or stash them before migration.');
+                out('Converting nina-config Git submodule to a normal managed checkout...');
+                run(['git', 'submodule', 'deinit', '-f', '--', 'nina-config'], $root);
+                run(['git', 'rm', '-f', '--', 'nina-config'], $root);
+                if (is_file($root . '/.gitmodules')) {
+                    try { run(['git', 'config', '-f', '.gitmodules', '--remove-section', 'submodule.nina-config'], $root); } catch (Throwable $ignored) {}
+                    run(['git', 'add', '.gitmodules'], $root);
+                }
+            } else {
+                fail('nina-config uses a .git file but is not a recognised submodule; convert it manually before migration.');
+            }
         }
         if (!file_exists($config)) {
             out('Cloning centrally managed NINA configuration...');
@@ -479,11 +411,6 @@ function updateSite(bool $allowDirty = false): void
     $config = configDirectory($root);
     assertManagedConfig($config);
 
-    // Existing installations may still record nina-config as a submodule.
-    // Detach it before checking its own worktree: parent-repo gitlink changes
-    // are migration state, not local modifications to the config checkout.
-    detachConfigSubmodule($root, $config);
-
     $dirtyCheckouts = [];
     $configDirty = checkoutChanges($config);
     if ($configDirty !== '') $dirtyCheckouts['nina-config'] = $configDirty;
@@ -522,7 +449,7 @@ function updateSite(bool $allowDirty = false): void
     $backupDir = sys_get_temp_dir() . '/nina-update-' . bin2hex(random_bytes(6));
     if (!mkdir($backupDir, 0700, true)) fail('Could not create update backup directory.');
 
-    $backupFiles = ['composer.json', 'package.json', 'composer.lock', 'package-lock.json'];
+    $backupFiles = ['composer.json', 'package.json', 'composer.lock', 'package-lock.json', 'nina.json'];
     $backupState = [];
     foreach ($backupFiles as $filename) {
         $backupState[$filename] = copyIfPresent($root . '/' . $filename, $backupDir . '/' . $filename);
@@ -532,7 +459,7 @@ function updateSite(bool $allowDirty = false): void
         run(['git', 'pull', '--ff-only', 'origin', $configBranch], $config);
         run(['php', 'nina-config/scripts/sync-manifests.php'], $root);
         $after = readJson($root . '/composer.json');
-        composerUpdateForManifestChange($root, $before, $after, $ninaDirty !== '' && $allowDirty);
+        composerUpdateForManifestChange($root, $before, $after);
         clearCompiledViews($root);
         run(['bash', './compile'], $root);
         out('NINA configuration and dependencies updated successfully.');
@@ -549,6 +476,9 @@ function updateSite(bool $allowDirty = false): void
             run(['git', 'reset', '--keep', $oldCommit], $config);
             foreach ($backupFiles as $filename) {
                 $target = $root . '/' . $filename;
+                // Remove symlinks before restoring bytes: copy() follows a target
+                // symlink and could otherwise overwrite a file inside nina-config.
+                if (is_link($target)) unlink($target);
                 if ($backupState[$filename]) {
                     if (!copy($backupDir . '/' . $filename, $target)) {
                         throw new RuntimeException("Could not restore {$filename}");
@@ -557,7 +487,18 @@ function updateSite(bool $allowDirty = false): void
                     unlink($target);
                 }
             }
-            if ($backupState['composer.lock']) run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+
+            // The pre-update lockfile may already have been inconsistent with its
+            // manifest (as on older sites). Never run Composer against that pair.
+            // Only reinstall when Composer confirms the restored lock is usable.
+            if ($backupState['composer.lock']) {
+                try {
+                    run(['composer', 'install', '--dry-run', '--no-interaction', '--prefer-dist'], $root);
+                    run(['composer', 'install', '--no-interaction', '--prefer-dist'], $root);
+                } catch (Throwable $installError) {
+                    error('The original manifest/lockfile pair was restored, but Composer could not validate/reinstall it. The vendor directory has been left untouched: ' . $installError->getMessage());
+                }
+            }
             clearCompiledViews($root);
             // Only rebuild if the managed compile script is available.
             if (is_file($root . '/compile')) run(['bash', './compile'], $root);
@@ -600,7 +541,7 @@ function statusSite(): void
     out('npm lock:      ' . (is_file($root . '/package-lock.json') ? 'present' : 'missing'));
     out('Local NINA development: ' . (is_file($root . '/' . DEV_COMPOSER_FILE) ? 'enabled' : 'disabled'));
     $state = siteState($root);
-    out('NINA package constraint: ' . ($state['package']['constraint'] ?? ($manifest = readJson($root . '/composer.json'))['require']['mrjohnmain/nina'] ?? 'unknown'));
+    out('NINA package constraint: dev-main (centrally pinned)');
     out('Configuration policy: remote default branch (shared across sites)');
 }
 
@@ -685,14 +626,13 @@ function help(): void
 NINA Installer
 
 Usage:
-  nina new <directory> [--nina=<constraint>]  Create a site with a selected NINA package version
+  nina new <directory>             Create a site using the centrally pinned NINA dev-main branch
   nina init                  Initialise a new/incomplete NINA site
   nina init --existing       Migrate an existing Laravel site with a backup
   nina init --existing --dry-run  Preview an existing-site migration
   nina update [--allow-dirty] Update central config and affected Composer packages
                               --allow-dirty bypasses dirty-checks without discarding local changes
   nina status                Show configuration and development status
-  nina package set <constraint>  Select this site's NINA Composer version/branch
   nina dev enable <path>     Link a local NINA package checkout
   nina dev disable           Return to the site's normal Composer lockfile
 
@@ -706,13 +646,9 @@ $command = $argv[1] ?? 'help';
 try {
     switch ($command) {
         case 'new':
-            if (!isset($argv[2])) fail('Usage: nina new <directory> [--nina=<constraint>]');
-            $ninaConstraint = 'dev-main';
-            foreach (array_slice($argv, 3) as $option) {
-                if (str_starts_with($option, '--nina=')) $ninaConstraint = substr($option, 7);
-                else fail("Unknown option '{$option}' for nina new.");
-            }
-            newSite($argv[2], $ninaConstraint);
+            if (!isset($argv[2])) fail('Usage: nina new <directory>');
+            foreach (array_slice($argv, 3) as $option) fail("Unknown option '{$option}' for nina new. NINA is pinned to dev-main.");
+            newSite($argv[2], 'dev-main');
             break;
         case 'init':
             $existing = in_array('--existing', $argv, true);
@@ -729,8 +665,7 @@ try {
             statusSite();
             break;
         case 'package':
-            if (($argv[2] ?? '') === 'set' && isset($argv[3])) packageSet($argv[3]);
-            else fail('Usage: nina package set <version|branch-constraint>');
+            fail('Per-site NINA version selection is no longer supported. NINA is centrally pinned to dev-main; run nina update to reconcile the site.');
             break;
         case 'dev':
             $action = $argv[2] ?? '';
